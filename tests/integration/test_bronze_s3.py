@@ -1,15 +1,38 @@
+from pathlib import Path
+
 import pendulum
 import pytest
+from airflow.dag_processing.dagbag import DagBag
 
 from dlt_sources import pipelines
 from dlt_sources.core.containers import Container
 from dlt_sources.core.enums import Destination
 
-pytestmark = pytest.mark.integration
+DAGS_DIR = Path(__file__).resolve().parents[2] / "dags"
 
 PERIOD = pendulum.interval(pendulum.parse("2024-01-01"), pendulum.parse("2024-01-04"))
 
+DAG_IDS = [
+    "ingest_zones",
+    "ingest_calendar",
+    "ingest_weather",
+    "ingest_nyc311",
+    "ingest_nyc",
+]
 
+
+@pytest.fixture(scope="module")
+def dagbag() -> DagBag:
+    return DagBag(dag_folder=str(DAGS_DIR))
+
+
+@pytest.mark.parametrize("dag_id", DAG_IDS)
+def test_dag_loads_without_import_errors(dagbag: DagBag, dag_id: str):
+    assert dagbag.import_errors == {}
+    assert dag_id in dagbag.dag_ids
+
+
+@pytest.mark.integration
 def test_bronze_calendar_to_rustfs(rustfs):
     info = pipelines.run_calendar(
         PERIOD,
