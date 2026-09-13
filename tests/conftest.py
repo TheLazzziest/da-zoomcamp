@@ -1,4 +1,13 @@
+import os
+import tempfile
+from pathlib import Path
+
 import pytest
+
+# Must be set before Airflow's config is first loaded by test modules.
+os.environ.setdefault("AIRFLOW_HOME", tempfile.mkdtemp(prefix="airflow-tests-"))
+
+DAGS_DIR = Path(__file__).resolve().parent.parent / "dags"
 
 
 def pytest_addoption(parser):
@@ -23,6 +32,35 @@ def pytest_collection_modifyitems(config, items):
     for item in items:
         if item.get_closest_marker("integration") is not None:
             item.add_marker(skip)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def airflow_db():
+    """Initialize the Airflow metadata database once per test session."""
+    from airflow.utils.db import initdb
+
+    initdb()
+    yield
+
+
+@pytest.fixture(scope="session")
+def dagbag():
+    from airflow.dag_processing.dagbag import DagBag
+
+    return DagBag(dag_folder=str(DAGS_DIR))
+
+
+@pytest.fixture(scope="session")
+def local_bucket(tmp_path_factory):
+    """Configure the dlt filesystem destination once per session (throwaway bucket)."""
+    bucket = tmp_path_factory.mktemp("bucket")
+    env = pytest.MonkeyPatch()
+    env.setenv("DESTINATION__FILESYSTEM__BUCKET_URL", f"file://{bucket}")
+    env.setenv("DLT_DATA_DIR", str(tmp_path_factory.mktemp("dlt")))
+    env.setenv("RUNTIME__DLTHUB_TELEMETRY", "false")
+    env.setenv("AIRFLOW_VAR_DESTINATION", "filesystem")
+    yield bucket
+    env.undo()
 
 
 @pytest.fixture(scope="session", autouse=True)
