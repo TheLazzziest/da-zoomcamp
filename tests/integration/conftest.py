@@ -1,30 +1,39 @@
 import time
 from dataclasses import dataclass
+from typing import Any
 
+import boto3
 import httpx
 import pytest
+from botocore.config import Config
 from testcontainers.core.container import DockerContainer
 
 RUSTFS_IMAGE = "rustfs/rustfs:1.0.0-rc.6"
+RUSTFS_ACCESS_KEY = "rustfsadmin"
+RUSTFS_SECRET_KEY = "rustfsadmin"
+RUSTFS_BUCKET = "bronze"
 
 
 @dataclass
 class RustFS:
     endpoint: str
-    access_key: str
-    secret_key: str
     bucket: str
+    client: Any
+
+    def object_keys(self) -> list[str]:
+        response = self.client.list_objects_v2(Bucket=self.bucket)
+        return [obj["Key"] for obj in response.get("Contents", [])]
 
 
 @pytest.fixture(scope="session")
-def rustfs():
-    """Start a RustFS (S3-compatible) container and yield its connection settings."""
+def rustfs(tmp_path_factory):
+    """Start RustFS, create the bucket, and point the dlt filesystem destination at it."""
     container = (
         DockerContainer(RUSTFS_IMAGE)
         .with_env("RUSTFS_ADDRESS", "0.0.0.0:9000")
         .with_env("RUSTFS_CONSOLE_ADDRESS", "0.0.0.0:9001")
-        .with_env("RUSTFS_ACCESS_KEY", "rustfsadmin")
-        .with_env("RUSTFS_SECRET_KEY", "rustfsadmin")
+        .with_env("RUSTFS_ACCESS_KEY", RUSTFS_ACCESS_KEY)
+        .with_env("RUSTFS_SECRET_KEY", RUSTFS_SECRET_KEY)
         .with_exposed_ports(9000)
     )
     with container:
@@ -42,9 +51,28 @@ def rustfs():
         else:
             raise RuntimeError("RustFS did not become healthy in time")
 
-        yield RustFS(
-            endpoint=endpoint,
-            access_key="rustfsadmin",
-            secret_key="rustfsadmin",
-            bucket="bronze",
+        client = boto3.client(
+            "s3",
+            endpoint_url=endpoint,
+            aws_access_key_id=RUSTFS_ACCESS_KEY,
+            aws_secret_access_key=RUSTFS_SECRET_KEY,
+            region_name="us-east-1",
+            config=Config(s3={"addressing_style": "path"}),
         )
+        client.create_bucket(Bucket=RUSTFS_BUCKET)
+
+        env = pytest.MonkeyPatch()
+        env.setenv("DESTINATION__FILESYSTEM__BUCKET_URL", f"s3://{RUSTFS_BUCKET}")
+        env.setenv(
+            "DESTINATION__FILESYSTEM__CREDENTIALS__AWS_ACCESS_KEY_ID", RUSTFS_ACCESS_KEY
+        )
+        env.setenv(
+            "DESTINATION__FILESYSTEM__CREDENTIALS__AWS_SECRET_ACCESS_KEY",
+            RUSTFS_SECRET_KEY,
+        )
+        env.setenv("DESTINATION__FILESYSTEM__CREDENTIALS__ENDPOINT_URL", endpoint)
+        env.setenv("DESTINATION__FILESYSTEM__CREDENTIALS__REGION_NAME", "us-east-1")
+        env.setenv("DLT_DATA_DIR", str(tmp_path_factory.mktemp("dlt")))
+
+        yield RustFS(endpoint=endpoint, bucket=RUSTFS_BUCKET, client=client)
+        env.undo()
