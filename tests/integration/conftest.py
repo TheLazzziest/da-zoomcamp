@@ -1,4 +1,5 @@
 import time
+import uuid
 from dataclasses import dataclass
 from typing import Any
 
@@ -11,7 +12,7 @@ from testcontainers.core.container import DockerContainer
 RUSTFS_IMAGE = "rustfs/rustfs:1.0.0-rc.6"
 RUSTFS_ACCESS_KEY = "rustfsadmin"
 RUSTFS_SECRET_KEY = "rustfsadmin"
-RUSTFS_BUCKET = "bronze"
+RUSTFS_REGION = "us-east-1"
 
 
 @dataclass
@@ -26,8 +27,8 @@ class RustFS:
 
 
 @pytest.fixture(scope="session")
-def rustfs(tmp_path_factory):
-    """Start RustFS, create the bucket, and point the dlt filesystem destination at it."""
+def rustfs_server():
+    """Start RustFS once per session; yields ``(endpoint, boto3 client)``."""
     container = (
         DockerContainer(RUSTFS_IMAGE)
         .with_env("RUSTFS_ADDRESS", "0.0.0.0:9000")
@@ -56,23 +57,28 @@ def rustfs(tmp_path_factory):
             endpoint_url=endpoint,
             aws_access_key_id=RUSTFS_ACCESS_KEY,
             aws_secret_access_key=RUSTFS_SECRET_KEY,
-            region_name="us-east-1",
+            region_name=RUSTFS_REGION,
             config=Config(s3={"addressing_style": "path"}),
         )
-        client.create_bucket(Bucket=RUSTFS_BUCKET)
+        yield endpoint, client
 
-        env = pytest.MonkeyPatch()
-        env.setenv("DESTINATION__FILESYSTEM__BUCKET_URL", f"s3://{RUSTFS_BUCKET}")
-        env.setenv(
-            "DESTINATION__FILESYSTEM__CREDENTIALS__AWS_ACCESS_KEY_ID", RUSTFS_ACCESS_KEY
-        )
-        env.setenv(
-            "DESTINATION__FILESYSTEM__CREDENTIALS__AWS_SECRET_ACCESS_KEY",
-            RUSTFS_SECRET_KEY,
-        )
-        env.setenv("DESTINATION__FILESYSTEM__CREDENTIALS__ENDPOINT_URL", endpoint)
-        env.setenv("DESTINATION__FILESYSTEM__CREDENTIALS__REGION_NAME", "us-east-1")
-        env.setenv("DLT_DATA_DIR", str(tmp_path_factory.mktemp("dlt")))
 
-        yield RustFS(endpoint=endpoint, bucket=RUSTFS_BUCKET, client=client)
-        env.undo()
+@pytest.fixture
+def rustfs(rustfs_server, dlt_env, monkeypatch):
+    """Create a fresh bucket and point the dlt filesystem destination at it."""
+    endpoint, client = rustfs_server
+    bucket = f"bronze-{uuid.uuid4().hex[:12]}"
+    client.create_bucket(Bucket=bucket)
+
+    monkeypatch.setenv("DESTINATION__FILESYSTEM__BUCKET_URL", f"s3://{bucket}")
+    monkeypatch.setenv(
+        "DESTINATION__FILESYSTEM__CREDENTIALS__AWS_ACCESS_KEY_ID", RUSTFS_ACCESS_KEY
+    )
+    monkeypatch.setenv(
+        "DESTINATION__FILESYSTEM__CREDENTIALS__AWS_SECRET_ACCESS_KEY", RUSTFS_SECRET_KEY
+    )
+    monkeypatch.setenv("DESTINATION__FILESYSTEM__CREDENTIALS__ENDPOINT_URL", endpoint)
+    monkeypatch.setenv(
+        "DESTINATION__FILESYSTEM__CREDENTIALS__REGION_NAME", RUSTFS_REGION
+    )
+    return RustFS(endpoint=endpoint, bucket=bucket, client=client)

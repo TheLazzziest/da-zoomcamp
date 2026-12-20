@@ -1,10 +1,9 @@
 import datetime
 
-import common
 import httpx
-import pendulum
 import pytest
 from airflow.dag_processing.dagbag import DagBag
+from airflow.sdk import DagRunState, TaskInstanceState
 
 DAG_IDS = [
     "ingest_zones",
@@ -14,8 +13,8 @@ DAG_IDS = [
     "ingest_nyc",
 ]
 
-INTERVAL_START = datetime.datetime(2024, 1, 1, tzinfo=datetime.UTC)
-INTERVAL_END = datetime.datetime(2024, 1, 2, tzinfo=datetime.UTC)
+# Manual runs cover the cron period before this date (CronDataIntervalTimetable).
+RUN_DATE = datetime.datetime(2024, 1, 2, 12, tzinfo=datetime.UTC)
 
 ZONE_CSV = (
     '"LocationID","Borough","Zone","service_zone"\n'
@@ -78,17 +77,13 @@ def _patch_client(monkeypatch, module_path: str, payload, kind: str) -> None:
     )
 
 
-def _run_dag(dagbag: DagBag, dag_id: str, monkeypatch) -> None:
-    monkeypatch.setattr(
-        common,
-        "get_current_context",
-        lambda: {
-            "data_interval_start": INTERVAL_START,
-            "data_interval_end": INTERVAL_END,
-        },
-    )
-    task = dagbag.get_dag(dag_id).get_task("run")
-    task.python_callable()
+def _assert_all_succeeded(dag, dag_run) -> None:
+    assert dag_run.state == DagRunState.SUCCESS
+    for task in dag.tasks:
+        assert (
+            dag_run.get_task_instance(task_id=task.task_id).state
+            == TaskInstanceState.SUCCESS
+        )
 
 
 @pytest.mark.parametrize("dag_id", DAG_IDS)
@@ -98,33 +93,24 @@ def test_dag_loads_without_import_errors(dagbag: DagBag, dag_id: str):
 
 
 @pytest.mark.parametrize("dag_id", list(RUNNABLE_DAGS))
-def test_ingestion_dag_runs_e2e(dagbag, monkeypatch, local_bucket, dag_id):
+def test_ingestion_dag_runs_e2e(dagbag: DagBag, monkeypatch, local_bucket, dag_id):
+    """Run the DAG in-process (mocks reach the task) and write bronze to a local bucket."""
     patch = RUNNABLE_DAGS[dag_id]
     if patch is not None:
-        module_path, payload, kind = patch
-        _patch_client(monkeypatch, module_path, payload, kind)
+        _patch_client(monkeypatch, *patch)
 
-    _run_dag(dagbag, dag_id, monkeypatch)
+    dag = dagbag.get_dag(dag_id)
+    _assert_all_succeeded(dag, dag.test(logical_date=RUN_DATE))
 
     assert list(local_bucket.rglob("*.metadata.json")), f"{dag_id} wrote no bronze data"
 
 
 @pytest.mark.integration
-def test_bronze_calendar_to_rustfs(rustfs):
-    from dlt_sources import pipelines
-    from dlt_sources.core.containers import Container
-    from dlt_sources.core.enums import Destination
+@pytest.mark.parametrize("dag_id", DAG_IDS)
+def test_ingestion_dag_runs_on_rustfs(dagbag: DagBag, execution_api, rustfs, dag_id):
+    """Run the DAG through the executor against real sources and an S3 (RustFS) bucket."""
+    dag = dagbag.get_dag(dag_id)
+    _assert_all_succeeded(dag, dag.test(logical_date=RUN_DATE, use_executor=True))
 
-    info = pipelines.run_calendar(
-        pendulum.interval(pendulum.parse("2024-01-01"), pendulum.parse("2024-01-04")),
-        container=Container(),
-        granularities=["daily"],
-        destination=Destination.S3,
-        pipeline_name="test_bronze_s3",
-        dataset_name="calendar",
-        dev_mode=True,
-    )
-
-    assert info.loads_ids
     keys = rustfs.object_keys()
     assert any(key.endswith(".metadata.json") for key in keys), keys

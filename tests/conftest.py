@@ -1,13 +1,29 @@
 import os
+import secrets
+import socket
+import subprocess
+import sys
 import tempfile
+import time
 from pathlib import Path
 
+import httpx
 import pytest
 
 # Must be set before Airflow's config is first loaded by test modules.
 os.environ.setdefault("AIRFLOW_HOME", tempfile.mkdtemp(prefix="airflow-tests-"))
 
 DAGS_DIR = Path(__file__).resolve().parent.parent / "dags"
+os.environ.setdefault("AIRFLOW__CORE__DAGS_FOLDER", str(DAGS_DIR))
+os.environ.setdefault("AIRFLOW__CORE__EXECUTOR", "LocalExecutor")
+os.environ.setdefault("AIRFLOW__CORE__LOAD_EXAMPLES", "false")
+# The executor (test process) signs task-runner JWTs that the api-server verifies.
+# Without a shared secret both sides generate their own and the task fails with
+# "Invalid auth token".
+os.environ.setdefault("AIRFLOW__API_AUTH__JWT_SECRET", secrets.token_urlsafe(64))
+os.environ["PYTHONPATH"] = os.pathsep.join(
+    filter(None, [str(DAGS_DIR), os.environ.get("PYTHONPATH")])
+)
 
 
 def pytest_addoption(parser):
@@ -34,33 +50,78 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(skip)
 
 
-@pytest.fixture(scope="session", autouse=True)
-def airflow_db():
-    """Initialize the Airflow metadata database once per test session."""
-    from airflow.utils.db import initdb
-
-    initdb()
-    yield
+def get_free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("localhost", 0))
+        return s.getsockname()[1]
 
 
 @pytest.fixture(scope="session")
-def dagbag():
+def airflow_db():
+    """Migrate the Airflow metadata DB once per session (Airflow 3 has no ``db init``)."""
+    subprocess.run(
+        [sys.executable, "-m", "airflow", "db", "migrate"],
+        check=True,
+        capture_output=True,
+    )
+
+
+@pytest.fixture(scope="session")
+def execution_api(airflow_db):
+    """Run the Airflow Execution API for ``dag.test(use_executor=True)``.
+
+    In-process ``dag.test()`` does not need it.
+    """
+    port = get_free_port()
+    api = subprocess.Popen(
+        [sys.executable, "-m", "airflow", "api-server", "--port", str(port)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        health_url = f"http://127.0.0.1:{port}/api/v2/monitor/health"
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            try:
+                if httpx.get(health_url, timeout=2).status_code == 200:
+                    break
+            except httpx.HTTPError:
+                pass
+            time.sleep(1)
+        else:
+            raise RuntimeError("Airflow api-server did not become healthy")
+
+        os.environ["AIRFLOW__CORE__EXECUTION_API_SERVER_URL"] = (
+            f"http://127.0.0.1:{port}/execution/"
+        )
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        api.terminate()
+        api.wait(timeout=30)
+
+
+@pytest.fixture(scope="session")
+def dagbag(airflow_db):
     from airflow.dag_processing.dagbag import DagBag
 
     return DagBag(dag_folder=str(DAGS_DIR))
 
 
-@pytest.fixture(scope="session")
-def local_bucket(tmp_path_factory):
-    """Configure the dlt filesystem destination once per session (throwaway bucket)."""
-    bucket = tmp_path_factory.mktemp("bucket")
-    env = pytest.MonkeyPatch()
-    env.setenv("DESTINATION__FILESYSTEM__BUCKET_URL", f"file://{bucket}")
-    env.setenv("DLT_DATA_DIR", str(tmp_path_factory.mktemp("dlt")))
-    env.setenv("RUNTIME__DLTHUB_TELEMETRY", "false")
-    env.setenv("AIRFLOW_VAR_DESTINATION", "filesystem")
-    yield bucket
-    env.undo()
+@pytest.fixture
+def dlt_env(monkeypatch, tmp_path):
+    """Route every DAG's bronze load to the dlt filesystem destination, isolated per test."""
+    monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path / "dlt"))
+    monkeypatch.setenv("RUNTIME__DLTHUB_TELEMETRY", "false")
+    monkeypatch.setenv("AIRFLOW_VAR_DESTINATION", "filesystem")
+
+
+@pytest.fixture
+def local_bucket(dlt_env, monkeypatch, tmp_path):
+    """Point the dlt filesystem destination at a throwaway local bucket."""
+    bucket = tmp_path / "bucket"
+    bucket.mkdir()
+    monkeypatch.setenv("DESTINATION__FILESYSTEM__BUCKET_URL", f"file://{bucket}")
+    return bucket
 
 
 @pytest.fixture(scope="session", autouse=True)
